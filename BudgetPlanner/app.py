@@ -34,15 +34,14 @@ page = st.sidebar.radio(
     ["🏠 1. Dashboard", "📁 2. Projects", "📋 3. Budget Planning", "📥 4. Actuals", "🔮 5. Manual Forecast Adjustment", "⚠️ 6. Financial risk", "🔗 7. Task Mappings", "📤 8. Export", "🧭 9. Operating Guide"],
 )
 
-# Helper: project selector shown on most pages
+
 def select_project(label="Select project", state_key="selected_project_name"):
     projects = db.get_projects()
     if not projects:
         st.warning("No projects yet. Go to **📁 2. Projects** to create one.")
         return None, None
-    names = [p["name"] for p in projects]
 
-    # Keep project choice stable when navigating between pages/tabs.
+    names = [p["name"] for p in projects]
     if state_key not in st.session_state or st.session_state[state_key] not in names:
         st.session_state[state_key] = names[0]
 
@@ -53,6 +52,7 @@ def select_project(label="Select project", state_key="selected_project_name"):
     proj = next(p for p in projects if p["name"] == chosen)
     return proj["id"], proj
 
+
 CATEGORIES = ["Labour", "Materials", "Travel", "External Services", "Software", "Hardware", "Overhead", "Other"]
 
 
@@ -60,7 +60,6 @@ def guess_column(df_columns, candidates):
     """Return the first matching column name using case-insensitive contains checks."""
     lowered = {str(c).strip().lower(): c for c in df_columns}
     for key in candidates:
-        # exact match first
         if key in lowered:
             return lowered[key]
     for key in candidates:
@@ -656,9 +655,18 @@ if page == "🏠 1. Dashboard":
                 plan_tasks = db.get_plan_tasks(p["id"])
                 if plan_tasks:
                     plan_vmap = db.get_plan_values_for_project(p["id"])
+                    plan_tvmap = db.get_plan_text_values_for_project(p["id"])
+                    plan_cols = db.get_plan_columns(p["id"])
+                    plan_mcr_col = _select_best_project_mcr_col(plan_cols, plan_tasks, plan_tvmap, plan_vmap)
                     for t in plan_tasks:
                         tid = int(t.get("id") or 0)
                         p_cost_type = _plan_cost_type(t.get("cost_type"))
+                        _plan_mcr_val = ""
+                        if plan_mcr_col:
+                            _plan_mcr_val = str(plan_tvmap.get((tid, plan_mcr_col), "") or "").strip()
+                            if not _plan_mcr_val:
+                                _plan_mcr_val = str(plan_vmap.get((tid, plan_mcr_col), "") or "").strip()
+                        _plan_mcr_val = _canonical_project_mcr(_plan_mcr_val) or "(blank)"
                         for (task_id, col_key), val in plan_vmap.items():
                             if int(task_id) != tid:
                                 continue
@@ -668,6 +676,7 @@ if page == "🏠 1. Dashboard":
                                 {
                                     "Project": p["name"],
                                     "Month": str(col_key),
+                                    "MCR Project": _plan_mcr_val,
                                     "Cost Type": p_cost_type,
                                     "Amount": float(val or 0.0),
                                 }
@@ -675,6 +684,22 @@ if page == "🏠 1. Dashboard":
 
             if monthly_rows:
                 monthly_df = pd.DataFrame(monthly_rows)
+                plan_df_all = pd.DataFrame(plan_rows) if plan_rows else pd.DataFrame(columns=["Project", "Month", "MCR Project", "Cost Type", "Amount"])
+
+                _mcr_options_13 = sorted(
+                    set(monthly_df.get("MCR Project", pd.Series(dtype=str)).astype(str).tolist())
+                    | set(plan_df_all.get("MCR Project", pd.Series(dtype=str)).astype(str).tolist())
+                )
+                _selected_mcrs_13 = st.multiselect(
+                    "Filter by MCR Project",
+                    options=_mcr_options_13,
+                    default=_mcr_options_13,
+                    key="dash_monthly_mcr_filter",
+                )
+                if _selected_mcrs_13:
+                    monthly_df = monthly_df[monthly_df["MCR Project"].astype(str).isin(_selected_mcrs_13)].copy()
+                    plan_df_all = plan_df_all[plan_df_all["MCR Project"].astype(str).isin(_selected_mcrs_13)].copy()
+
                 monthly_agg = (
                     monthly_df.groupby(["Month", "Cost Type"], as_index=False)["Amount"]
                     .sum()
@@ -682,10 +707,9 @@ if page == "🏠 1. Dashboard":
                 )
 
                 plan_agg = pd.DataFrame(columns=["Month", "Cost Type", "Amount"])
-                if plan_rows:
-                    plan_df = pd.DataFrame(plan_rows)
+                if not plan_df_all.empty:
                     plan_agg = (
-                        plan_df.groupby(["Month", "Cost Type"], as_index=False)["Amount"]
+                        plan_df_all.groupby(["Month", "Cost Type"], as_index=False)["Amount"]
                         .sum()
                         .sort_values("Month")
                     )
@@ -1157,8 +1181,19 @@ if page == "🏠 1. Dashboard":
 
                         _risk_bundle = db.compute_project_financial_risk_monthly(_cmp_proj["id"], _cmp_months)
                         _risk_mappings_for_project = db.list_financial_risk_mappings(_cmp_proj["id"])
+                        _risk_rows_for_project = db.list_financial_risks(_cmp_proj["id"])
+                        _risk_row_by_id = {int(_r.get("id") or 0): _r for _r in _risk_rows_for_project}
                         _selected_covered_by_risk = {}
+                        _rmit_covered_by_risk_chart = {}
                         for _risk_mapping in _risk_mappings_for_project:
+                            _risk_id = int(_risk_mapping.get("risk_id") or 0)
+                            _risk_row = _risk_row_by_id.get(_risk_id, {})
+                            _risk_link_type = str(_risk_row.get("link_type") or "standalone").strip().lower()
+                            if _risk_link_type == "existing_task":
+                                _origin_mcr = _cmp_canonical_project_no(_risk_row.get("linked_mcr"))
+                                if _origin_mcr in _summary_mcr_scope:
+                                    _rmit_covered_by_risk_chart[_risk_id] = _rmit_covered_by_risk_chart.get(_risk_id, 0.0) + float(_risk_mapping.get("covered_amount") or 0.0)
+
                             _mitigation_status = str(_risk_mapping.get("mitigation_status") or "planned").strip().lower() or "planned"
                             if _mitigation_status == "implemented":
                                 _mitigation_status = "approved"
@@ -1168,7 +1203,6 @@ if page == "🏠 1. Dashboard":
                                 continue
                             _mapped_mcr = _cmp_canonical_project_no(_risk_mapping.get("mapped_mcr"))
                             if _mapped_mcr in _summary_mcr_scope:
-                                _risk_id = int(_risk_mapping.get("risk_id") or 0)
                                 _selected_covered_by_risk[_risk_id] = _selected_covered_by_risk.get(_risk_id, 0.0) + float(_risk_mapping.get("covered_amount") or 0.0)
 
                         _risk_monthly_vals = {_m: 0.0 for _m in _cmp_months}
@@ -1195,6 +1229,8 @@ if page == "🏠 1. Dashboard":
                         _risk_monthly["Financial Risks Monthly (\u20ac)"] = _risk_monthly["Month"].astype(str).map(lambda _m: _risk_monthly_vals.get(_m, 0.0))
                         _risk_monthly["Financial Risks Cum (\u20ac)"] = pd.to_numeric(_risk_monthly["Financial Risks Monthly (\u20ac)"], errors="coerce").fillna(0.0).cumsum()
 
+                        _rmit_total_coverage_chart = float(sum(float(_v or 0.0) for _v in _rmit_covered_by_risk_chart.values()))
+
                         _chart_df = _actual_stacked.copy()
                         _chart = px.bar(
                             _chart_df,
@@ -1207,6 +1243,8 @@ if page == "🏠 1. Dashboard":
                             title="Monthly Actuals by Project No. vs Budget Targets",
                         )
                         _month_x_map = {str(_m): float(_i) for _i, _m in enumerate(_month_order)}
+                        _rmit_line_x = []
+                        _rmit_line_y = []
 
                         def _month_x(_month):
                             return _month_x_map.get(str(_month), float(len(_month_x_map) - 1))
@@ -1343,6 +1381,30 @@ if page == "🏠 1. Dashboard":
                                 )
                             )
 
+                            _rmit_line_x = list(_eac_line_x)
+                            _rmit_line_y = []
+                            if _rmit_line_x:
+                                _rmit_start_y = float(_eac_line_y[0])
+                                _rmit_end_y = float(_eac_line_y[-1]) - _rmit_total_coverage_chart
+                                _rmit_steps = max(len(_rmit_line_x) - 1, 1)
+                                _rmit_line_y = [
+                                    _rmit_start_y + ((_rmit_end_y - _rmit_start_y) * (_idx / _rmit_steps))
+                                    for _idx in range(len(_rmit_line_x))
+                                ]
+                            _chart.add_trace(
+                                go.Scatter(
+                                    x=[_month_x(_m) for _m in _rmit_line_x],
+                                    y=_rmit_line_y,
+                                    mode="lines+markers",
+                                    name="Risk-mitigated Forecast EAC",
+                                    legendgroup="rmit",
+                                    line={"dash": "dashdot", "width": 3, "color": "#F28E2B"},
+                                    marker={"size": 6, "symbol": "circle-open"},
+                                    customdata=_rmit_line_x,
+                                    hovertemplate="Risk-mitigated Forecast EAC<br>Month: %{customdata}<br>Amount: € %{y:,.0f}<extra></extra>",
+                                )
+                            )
+
                             _risk_plan_months = _risk_monthly[_risk_monthly["Month"].astype(str) >= _current_ym].copy()
                             if not _risk_plan_months.empty:
                                 _risk_line_x = _risk_plan_months["Month"].astype(str).tolist()
@@ -1393,10 +1455,11 @@ if page == "🏠 1. Dashboard":
                             "actual_trend": (0.18, 3),
                             "eac": (0.18, -1),
                             "risk": (0.18, 1),
+                            "rmit": (0.18, -3),
                         }
                         _label_offsets = dict(_label_position_defaults)
                         with st.expander("Endpoint label positions", expanded=False):
-                            _offset_cols = st.columns(5)
+                            _offset_cols = st.columns(6)
                             for _offset_col, (_offset_key, _offset_label) in zip(
                                 _offset_cols,
                                 [
@@ -1405,6 +1468,7 @@ if page == "🏠 1. Dashboard":
                                     ("actual_trend", "Actual Trend"),
                                     ("eac", "Forecast EAC"),
                                     ("risk", "Risk"),
+                                    ("rmit", "Risk-mitigated"),
                                 ],
                             ):
                                 _default_x, _default_y = _label_position_defaults[_offset_key]
@@ -1437,6 +1501,10 @@ if page == "🏠 1. Dashboard":
                             _risk_final = _risk_line_y[-1]
                             _risk_final_x = _risk_line_x[-1]
                             _label_y_values.append(float(_risk_final))
+                        if _rmit_line_y:
+                            _rmit_final = _rmit_line_y[-1]
+                            _rmit_final_x = _rmit_line_x[-1]
+                            _label_y_values.append(float(_rmit_final))
                         _label_y_span = max(_label_y_values) - min(_label_y_values) if _label_y_values else 0.0
                         _label_y_unit = _label_y_span / 100 if abs(_label_y_span) > 0.000001 else 1.0
 
@@ -1464,6 +1532,8 @@ if page == "🏠 1. Dashboard":
                             _add_endpoint_label("eac", "eac", _eac_final_x, _eac_final, _eac_final, "#C75000")
                         if _risk_line_y:
                             _add_endpoint_label("risk", "risk", _risk_final_x, _risk_final, _risk_final, "#8E44AD")
+                        if _rmit_line_y:
+                            _add_endpoint_label("rmit", "rmit", _rmit_final_x, _rmit_final, _rmit_final, "#F28E2B")
                         _chart_config = {"displayModeBar": True}
                         st.plotly_chart(_chart, use_container_width=True, config=_chart_config)
 
@@ -1477,6 +1547,18 @@ if page == "🏠 1. Dashboard":
                             "identified": "Identified",
                             "cancelled": "Cancelled",
                         }
+                        _pf_org_col_key = None
+                        for _cm in _cmp_cols:
+                            _k_norm = str(_cm.get("col_key") or "").strip().lower().replace("_", " ")
+                            _l_norm = str(_cm.get("col_label") or "").strip().lower().replace("_", " ")
+                            if (
+                                "organisation" in _k_norm
+                                or "organization" in _k_norm
+                                or "organisation" in _l_norm
+                                or "organization" in _l_norm
+                            ):
+                                _pf_org_col_key = _cm.get("col_key")
+                                break
 
                         def _pf_norm_mitigation_status(_status_raw):
                             _status = str(_status_raw or "planned").strip().lower() or "planned"
@@ -1501,6 +1583,14 @@ if page == "🏠 1. Dashboard":
                             _ordered.extend(str(_s).title() for _s in _remaining)
                             return ", ".join(_ordered)
 
+                        def _pf_cost_type_label(_raw_cost_type):
+                            _txt = str(_raw_cost_type or "").strip().lower()
+                            return "Labour costs" if "lab" in _txt else "Other cost"
+
+                        def _pf_merge_csv_values(_values, _default=""):
+                            _clean = sorted({str(_v).strip() for _v in _values if str(_v).strip()})
+                            return ", ".join(_clean) if _clean else _default
+
                         _pf_risk_by_id = {int(_r.get("id") or 0): _r for _r in _pf_risk_rows}
                         _pf_mitigation_coverage_by_origin_task = {}
                         _pf_mitigation_coverage_by_origin_mcr = {}
@@ -1515,19 +1605,42 @@ if page == "🏠 1. Dashboard":
                             _covered_amount = float(_mit.get("covered_amount") or 0.0)
                             _status_norm = _pf_norm_mitigation_status(_mit.get("mitigation_status"))
                             if _origin_mcr:
-                                _pf_mitigation_coverage_by_origin_mcr.setdefault(_origin_mcr, {"amount": 0.0, "statuses": []})
+                                _pf_mitigation_coverage_by_origin_mcr.setdefault(
+                                    _origin_mcr,
+                                    {"amount": 0.0, "approved_amount": 0.0, "approved_planned_amount": 0.0, "statuses": []},
+                                )
                                 _pf_mitigation_coverage_by_origin_mcr[_origin_mcr]["amount"] += _covered_amount
+                                if _status_norm == "approved":
+                                    _pf_mitigation_coverage_by_origin_mcr[_origin_mcr]["approved_amount"] += _covered_amount
+                                    _pf_mitigation_coverage_by_origin_mcr[_origin_mcr]["approved_planned_amount"] += _covered_amount
+                                elif _status_norm == "planned":
+                                    _pf_mitigation_coverage_by_origin_mcr[_origin_mcr]["approved_planned_amount"] += _covered_amount
                                 _pf_mitigation_coverage_by_origin_mcr[_origin_mcr]["statuses"].append(_status_norm)
                             if _origin_mcr and _origin_task:
                                 _task_key = (_origin_mcr.lower(), _origin_task.lower())
-                                _pf_mitigation_coverage_by_origin_task.setdefault(_task_key, {"amount": 0.0, "statuses": []})
+                                _pf_mitigation_coverage_by_origin_task.setdefault(
+                                    _task_key,
+                                    {"amount": 0.0, "approved_amount": 0.0, "approved_planned_amount": 0.0, "statuses": []},
+                                )
                                 _pf_mitigation_coverage_by_origin_task[_task_key]["amount"] += _covered_amount
+                                if _status_norm == "approved":
+                                    _pf_mitigation_coverage_by_origin_task[_task_key]["approved_amount"] += _covered_amount
+                                    _pf_mitigation_coverage_by_origin_task[_task_key]["approved_planned_amount"] += _covered_amount
+                                elif _status_norm == "planned":
+                                    _pf_mitigation_coverage_by_origin_task[_task_key]["approved_planned_amount"] += _covered_amount
                                 _pf_mitigation_coverage_by_origin_task[_task_key]["statuses"].append(_status_norm)
 
                         for _t in _cmp_tasks:
                             _tid = int(_t["id"])
                             _tn = _cmp_task_label(_t.get("task_name"))
                             _rg = str(_t.get("resource_group") or "").strip() or "(blank)"
+                            _cost_type = _pf_cost_type_label(_t.get("cost_type"))
+                            _organization = ""
+                            if _pf_org_col_key:
+                                _organization = str(_cmp_tvmap.get((_tid, _pf_org_col_key), "") or "").strip()
+                                if not _organization:
+                                    _organization = str(_cmp_vmap.get((_tid, _pf_org_col_key), "") or "").strip()
+                            _organization = _organization or "(blank)"
                             _mcr_val = ""
                             if _cmp_mcr_col:
                                 _mcr_val = str(_cmp_tvmap.get((_tid, _cmp_mcr_col), "") or "").strip()
@@ -1539,6 +1652,8 @@ if page == "🏠 1. Dashboard":
                                     {
                                         "Project MCR #": _mcr_val,
                                         "Task": _tn,
+                                        "Cost type": _cost_type,
+                                        "Organization": _organization,
                                         "Resource group": _rg,
                                         "__task_id": _tid,
                                     }
@@ -1573,17 +1688,24 @@ if page == "🏠 1. Dashboard":
                                     _eac_total = _actual_ytd + _future_eac
                                     _avg_monthly_actual = _actual_ytd / _n_completed_months if _n_completed_months > 0 else 0.0
                                     _prognosis_ytd = _avg_monthly_actual * len(_cmp_months)
-                                    _mcr_mit = _pf_mitigation_coverage_by_origin_mcr.get(_mcr, {"amount": 0.0, "statuses": []})
+                                    _mcr_mit = _pf_mitigation_coverage_by_origin_mcr.get(
+                                        _mcr,
+                                        {"amount": 0.0, "approved_amount": 0.0, "approved_planned_amount": 0.0, "statuses": []},
+                                    )
                                     _pf_analysis_rows.append(
                                         {
                                             "Project MCR #": _mcr,
                                             "Driver": "(MCR-level aggregate)",
+                                            "Cost type": _pf_merge_csv_values(_mcr_items["Cost type"].tolist(), "(multiple)"),
+                                            "Organization": _pf_merge_csv_values(_mcr_items["Organization"].tolist(), "(multiple)"),
                                             "Resource group": "(multiple)",
                                             "Budget (€)": _plan_total,
                                             "YTD Actual (€)": _actual_ytd,
                                             "Prognosis (YTD actuals) (€)": _prognosis_ytd,
                                             "Forecast EAC (€)": _eac_total,
                                             "Risk mitigation coverage (€)": float(_mcr_mit.get("amount", 0.0) or 0.0),
+                                            "Risk mitigation coverage approved (€)": float(_mcr_mit.get("approved_amount", 0.0) or 0.0),
+                                            "Risk mitigation coverage approved+planned (€)": float(_mcr_mit.get("approved_planned_amount", 0.0) or 0.0),
                                             "Risk mitigation implementation status": _pf_format_mitigation_statuses(_mcr_mit.get("statuses", [])),
                                             "Overshoot (€)": _eac_total - _plan_total,
                                         }
@@ -1593,6 +1715,8 @@ if page == "🏠 1. Dashboard":
                                     for _task_name, _task_group in _task_groups:
                                         _task_name = str(_task_name or "").strip() or "(unmapped task)"
                                         _task_ids = sorted({int(_tid) for _tid in _task_group["__task_id"].tolist()})
+                                        _cost_type_label = _pf_merge_csv_values(_task_group["Cost type"].tolist(), "(blank)")
+                                        _organization_label = _pf_merge_csv_values(_task_group["Organization"].tolist(), "(blank)")
                                         _rg_label = ", ".join(sorted({str(_rg).strip() for _rg in _task_group["Resource group"].tolist() if str(_rg).strip()})) or "(blank)"
                                         _plan_total = 0.0
                                         _future_eac = 0.0
@@ -1607,17 +1731,24 @@ if page == "🏠 1. Dashboard":
                                         if abs(_plan_total) > 0.000001 or abs(_eac_total) > 0.000001:
                                             _avg_monthly_actual = _actual_ytd / _n_completed_months if _n_completed_months > 0 else 0.0
                                             _prognosis_ytd = _avg_monthly_actual * len(_cmp_months)
-                                            _task_mit = _pf_mitigation_coverage_by_origin_task.get((_mcr.lower(), _task_name.lower()), {"amount": 0.0, "statuses": []})
+                                            _task_mit = _pf_mitigation_coverage_by_origin_task.get(
+                                                (_mcr.lower(), _task_name.lower()),
+                                                {"amount": 0.0, "approved_amount": 0.0, "approved_planned_amount": 0.0, "statuses": []},
+                                            )
                                             _pf_analysis_rows.append(
                                                 {
                                                     "Project MCR #": _mcr,
                                                     "Driver": _task_name,
+                                                    "Cost type": _cost_type_label,
+                                                    "Organization": _organization_label,
                                                     "Resource group": _rg_label,
                                                     "Budget (€)": _plan_total,
                                                     "YTD Actual (€)": _actual_ytd,
                                                     "Prognosis (YTD actuals) (€)": _prognosis_ytd,
                                                     "Forecast EAC (€)": _eac_total,
                                                     "Risk mitigation coverage (€)": float(_task_mit.get("amount", 0.0) or 0.0),
+                                                    "Risk mitigation coverage approved (€)": float(_task_mit.get("approved_amount", 0.0) or 0.0),
+                                                    "Risk mitigation coverage approved+planned (€)": float(_task_mit.get("approved_planned_amount", 0.0) or 0.0),
                                                     "Risk mitigation implementation status": _pf_format_mitigation_statuses(_task_mit.get("statuses", [])),
                                                     "Overshoot (€)": _eac_total - _plan_total,
                                                 }
@@ -1651,17 +1782,24 @@ if page == "🏠 1. Dashboard":
                             if abs(_actual_ytd) > 0.000001 or abs(_future_eac) > 0.000001:
                                 _avg_monthly_actual = _actual_ytd / _n_completed_months if _n_completed_months > 0 else 0.0
                                 _prognosis_ytd = _avg_monthly_actual * len(_cmp_months)
-                                _mcr_mit = _pf_mitigation_coverage_by_origin_mcr.get(_mcr, {"amount": 0.0, "statuses": []})
+                                _mcr_mit = _pf_mitigation_coverage_by_origin_mcr.get(
+                                    _mcr,
+                                    {"amount": 0.0, "approved_amount": 0.0, "approved_planned_amount": 0.0, "statuses": []},
+                                )
                                 _pf_analysis_rows.append(
                                     {
                                         "Project MCR #": _mcr,
                                         "Driver": "(Actuals without matching plan)",
+                                        "Cost type": "",
+                                        "Organization": "",
                                         "Resource group": "(actuals only)",
                                         "Budget (€)": 0.0,
                                         "YTD Actual (€)": _actual_ytd,
                                         "Prognosis (YTD actuals) (€)": _prognosis_ytd,
                                         "Forecast EAC (€)": _eac_total,
                                         "Risk mitigation coverage (€)": float(_mcr_mit.get("amount", 0.0) or 0.0),
+                                        "Risk mitigation coverage approved (€)": float(_mcr_mit.get("approved_amount", 0.0) or 0.0),
+                                        "Risk mitigation coverage approved+planned (€)": float(_mcr_mit.get("approved_planned_amount", 0.0) or 0.0),
                                         "Risk mitigation implementation status": _pf_format_mitigation_statuses(_mcr_mit.get("statuses", [])),
                                         "Overshoot (€)": _eac_total,
                                     }
@@ -1738,11 +1876,154 @@ if page == "🏠 1. Dashboard":
                                 _pf_analysis_df["Forecast EAC (€)"] = pd.to_numeric(_pf_analysis_df["Forecast EAC (€)"], errors="coerce").fillna(0.0)
                                 _pf_analysis_df["Prognosis (YTD actuals) (€)"] = pd.to_numeric(_pf_analysis_df["Prognosis (YTD actuals) (€)"], errors="coerce").fillna(0.0)
                                 _pf_analysis_df["Risk mitigation coverage (€)"] = pd.to_numeric(_pf_analysis_df.get("Risk mitigation coverage (€)", 0.0), errors="coerce").fillna(0.0)
+                                _pf_analysis_df["Risk mitigation coverage approved (€)"] = pd.to_numeric(_pf_analysis_df.get("Risk mitigation coverage approved (€)", 0.0), errors="coerce").fillna(0.0)
+                                _pf_analysis_df["Risk mitigation coverage approved+planned (€)"] = pd.to_numeric(_pf_analysis_df.get("Risk mitigation coverage approved+planned (€)", 0.0), errors="coerce").fillna(0.0)
+
+                                def _pf_to_float(_value):
+                                    try:
+                                        if _value is None:
+                                            return 0.0
+                                        if isinstance(_value, str) and not _value.strip():
+                                            return 0.0
+                                        return float(_value)
+                                    except Exception:
+                                        return 0.0
+
+                                def _pf_driver_key_from_row(_row):
+                                    return (
+                                        str(_row.get("Project MCR #") or "").strip(),
+                                        str(_row.get("Driver") or "").strip(),
+                                        str(_row.get("Resource group") or "").strip(),
+                                    )
+
+                                def _pf_driver_key_label(_key):
+                                    _mcr, _driver, _rg = _key
+                                    return f"{_mcr} | {_driver} | {_rg or '(blank)'}"
+
+                                _pf_driver_group_rows = db.get_driver_groups(_cmp_proj["id"])
+                                _pf_driver_group_member_rows = db.get_project_driver_group_members(_cmp_proj["id"])
+                                _pf_driver_group_name_by_id = {
+                                    int(_g.get("id") or 0): str(_g.get("group_name") or "").strip()
+                                    for _g in _pf_driver_group_rows
+                                    if int(_g.get("id") or 0) > 0
+                                }
+                                _pf_driver_group_members_by_group_id = {}
+                                _pf_driver_group_id_by_key = {}
+                                for _member in _pf_driver_group_member_rows:
+                                    _group_id = int(_member.get("group_id") or 0)
+                                    _key = (
+                                        str(_member.get("project_mcr") or "").strip(),
+                                        str(_member.get("driver_name") or "").strip(),
+                                        str(_member.get("resource_group") or "").strip(),
+                                    )
+                                    _pf_driver_group_members_by_group_id.setdefault(_group_id, []).append(_key)
+                                    _pf_driver_group_id_by_key[_key] = _group_id
+
+                                _pf_source_rows = []
+                                for _source_idx, _source_row in _pf_analysis_df.reset_index(drop=True).iterrows():
+                                    _row_dict = _source_row.to_dict()
+                                    _row_key = _pf_driver_key_from_row(_row_dict)
+                                    _row_dict["__driver_key"] = _row_key
+                                    _row_dict["__source_index"] = int(_source_idx)
+                                    _row_dict["__row_type"] = "driver"
+                                    _row_dict["__group_id"] = int(_pf_driver_group_id_by_key.get(_row_key, 0) or 0)
+                                    _row_dict["__group_name"] = _pf_driver_group_name_by_id.get(int(_row_dict["__group_id"] or 0), "")
+                                    _pf_source_rows.append(_row_dict)
+                                _pf_source_df = pd.DataFrame(_pf_source_rows)
+
+                                _pf_metric_columns = [
+                                    "Budget (€)",
+                                    "YTD Actual (€)",
+                                    "Prognosis (YTD actuals) (€)",
+                                    "Forecast EAC (€)",
+                                    "Risk mitigation coverage (€)",
+                                    "Risk mitigation coverage approved (€)",
+                                    "Risk mitigation coverage approved+planned (€)",
+                                    _gap_col,
+                                ]
+                                _pf_metric_rows = []
+                                _pf_display_rows = []
+                                if not _pf_source_df.empty:
+                                    _pf_source_row_by_key = {
+                                        _pf_driver_key_from_row(_row): _row
+                                        for _row in _pf_source_df.to_dict("records")
+                                    }
+                                    _pf_group_summary_rows = []
+                                    _pf_used_keys = set()
+                                    for _group in _pf_driver_group_rows:
+                                        _group_id = int(_group.get("id") or 0)
+                                        _group_name = str(_group.get("group_name") or "").strip()
+                                        _member_keys = [
+                                            _key
+                                            for _key in _pf_driver_group_members_by_group_id.get(_group_id, [])
+                                            if _key in _pf_source_row_by_key
+                                        ]
+                                        if not _member_keys:
+                                            continue
+                                        _member_rows = [_pf_source_row_by_key[_key] for _key in _member_keys]
+                                        _summary_row = {
+                                            "Project MCR #": "Grouping row",
+                                            "Driver": _group_name,
+                                            "Cost type": _pf_merge_csv_values([_r.get("Cost type", "") for _r in _member_rows], "multiple"),
+                                            "Organization": _pf_merge_csv_values([_r.get("Organization", "") for _r in _member_rows], "multiple"),
+                                            "Resource group": "multiple",
+                                            "__row_type": "group",
+                                            "__group_id": _group_id,
+                                            "__group_name": _group_name,
+                                            "__member_keys": _member_keys,
+                                        }
+                                        for _metric_col in _pf_metric_columns:
+                                            _summary_row[_metric_col] = sum(_pf_to_float(_r.get(_metric_col, 0.0)) for _r in _member_rows)
+                                        _summary_row["Risk mitigation implementation status"] = _pf_format_mitigation_statuses(
+                                            [
+                                                _part.strip()
+                                                for _row in _member_rows
+                                                for _part in str(_row.get("Risk mitigation implementation status") or "").split(",")
+                                                if _part.strip()
+                                            ]
+                                        )
+                                        _pf_group_summary_rows.append(_summary_row)
+                                        _pf_used_keys.update(_member_keys)
+
+                                    _pf_ungrouped_rows = [
+                                        _row
+                                        for _row in _pf_source_df.to_dict("records")
+                                        if _pf_driver_key_from_row(_row) not in _pf_used_keys
+                                    ]
+                                    _pf_group_summary_rows = sorted(_pf_group_summary_rows, key=lambda _r: _pf_to_float(_r.get(_gap_col, 0.0)), reverse=True)
+                                    _pf_ungrouped_rows = sorted(_pf_ungrouped_rows, key=lambda _r: _pf_to_float(_r.get(_gap_col, 0.0)), reverse=True)
+                                    _pf_metric_rows = list(_pf_group_summary_rows) + list(_pf_ungrouped_rows)
+                                    for _group_row in _pf_group_summary_rows:
+                                        _pf_display_rows.append(_group_row)
+                                        for _member_key in _group_row.get("__member_keys", []):
+                                            _member_row = dict(_pf_source_row_by_key[_member_key])
+                                            _member_row["__row_type"] = "member"
+                                            _pf_display_rows.append(_member_row)
+                                    _pf_display_rows.extend(_pf_ungrouped_rows)
+
+                                _pf_metric_df = pd.DataFrame(_pf_metric_rows)
+                                _pf_display_df = pd.DataFrame(_pf_display_rows)
+                                _pf_row_type_label = {
+                                    "group": "Group",
+                                    "member": "Member",
+                                    "driver": "Driver",
+                                }
+                                _pf_display_df["Row type"] = _pf_display_df.get("__row_type", "driver").map(
+                                    lambda _v: _pf_row_type_label.get(str(_v or "driver").strip().lower(), "Driver")
+                                )
                                 _prognosis_gap_col = "Gap (Prognosis (YTD actuals) vs Budget) (€)"
                                 _pf_analysis_df[_prognosis_gap_col] = _pf_analysis_df["Prognosis (YTD actuals) (€)"] - _pf_analysis_df["Budget (€)"]
                                 _pf_analysis_df["Risk-mitigated Forecast EAC (€)"] = _pf_analysis_df["Forecast EAC (€)"] - _pf_analysis_df["Risk mitigation coverage (€)"]
                                 _risk_mitigated_gap_col = "Gap (Risk-mitigated Forecast EAC vs Budget)"
                                 _pf_analysis_df[_risk_mitigated_gap_col] = _pf_analysis_df["Risk-mitigated Forecast EAC (€)"] - _pf_analysis_df["Budget (€)"]
+                                for _group_df in (_pf_metric_df, _pf_display_df):
+                                    _group_df[_prognosis_gap_col] = _group_df["Prognosis (YTD actuals) (€)"] - _group_df["Budget (€)"]
+                                    _group_df["Risk-mitigated Forecast EAC (€)"] = _group_df["Forecast EAC (€)"] - _group_df["Risk mitigation coverage (€)"]
+                                    _group_df[_risk_mitigated_gap_col] = _group_df["Risk-mitigated Forecast EAC (€)"] - _group_df["Budget (€)"]
+                                    _group_df[_gap_pct_col] = _group_df.apply(
+                                        lambda _r: (float(_r[_gap_col]) / float(_r["Budget (€)"]) * 100.0) if abs(float(_r["Budget (€)"])) > 0.000001 else (100.0 if float(_r[_gap_col]) > 0 else (-100.0 if float(_r[_gap_col]) < 0 else 0.0)),
+                                        axis=1,
+                                    )
                                 _pf_analysis_df[_gap_pct_col] = _pf_analysis_df.apply(
                                     lambda _r: (float(_r[_gap_col]) / float(_r["Budget (€)"]) * 100.0) if abs(float(_r["Budget (€)"])) > 0.000001 else (100.0 if float(_r[_gap_col]) > 0 else (-100.0 if float(_r[_gap_col]) < 0 else 0.0)),
                                     axis=1,
@@ -1765,22 +2046,27 @@ if page == "🏠 1. Dashboard":
                                     return "On track (+/-5%)"
 
                                 _pf_analysis_df["Status"] = _pf_analysis_df.apply(_pf_gap_status, axis=1)
-                                _pf_budget_total_summary = float(pd.to_numeric(_pf_analysis_df["Budget (€)"], errors="coerce").fillna(0.0).sum())
-                                _pf_forecast_eac_total_summary = float(pd.to_numeric(_pf_analysis_df["Forecast EAC (€)"], errors="coerce").fillna(0.0).sum())
+                                _pf_metric_df["Status"] = _pf_metric_df.apply(_pf_gap_status, axis=1)
+                                _pf_display_df["Status"] = _pf_display_df.apply(_pf_gap_status, axis=1)
+                                _pf_budget_total_summary = float(pd.to_numeric(_pf_metric_df["Budget (€)"], errors="coerce").fillna(0.0).sum())
+                                _pf_forecast_eac_total_summary = float(pd.to_numeric(_pf_metric_df["Forecast EAC (€)"], errors="coerce").fillna(0.0).sum())
                                 _pf_gap_summary = _pf_forecast_eac_total_summary - _pf_budget_total_summary
                                 _pf_gap_pct = (_pf_gap_summary / _pf_budget_total_summary * 100.0) if abs(_pf_budget_total_summary) > 0.000001 else 0.0
-                                _positive_drivers = _pf_analysis_df[_pf_analysis_df[_gap_col] > 0].copy()
-                                _negative_drivers = _pf_analysis_df[_pf_analysis_df[_gap_col] < 0].copy()
+                                _positive_drivers = _pf_metric_df[_pf_metric_df[_gap_col] > 0].copy()
+                                _negative_drivers = _pf_metric_df[_pf_metric_df[_gap_col] < 0].copy()
                                 _positive_total = float(pd.to_numeric(_positive_drivers[_gap_col], errors="coerce").fillna(0.0).sum()) if not _positive_drivers.empty else 0.0
                                 _negative_total = float(pd.to_numeric(_negative_drivers[_gap_col], errors="coerce").fillna(0.0).sum()) if not _negative_drivers.empty else 0.0
                                 _negative_driver_abs_total = abs(_negative_total)
 
-                                _pf_analysis_df[_driver_contrib_col] = _pf_analysis_df[_gap_col].apply(
+                                _pf_metric_df[_driver_contrib_col] = _pf_metric_df[_gap_col].apply(
+                                    lambda _v: (float(_v) / _positive_total * 100.0) if float(_v) > 0 and abs(_positive_total) > 0.000001 else ((abs(float(_v)) / _negative_driver_abs_total * 100.0) if float(_v) < 0 and abs(_negative_driver_abs_total) > 0.000001 else 0.0)
+                                )
+                                _pf_display_df[_driver_contrib_col] = _pf_display_df[_gap_col].apply(
                                     lambda _v: (float(_v) / _positive_total * 100.0) if float(_v) > 0 and abs(_positive_total) > 0.000001 else ((abs(float(_v)) / _negative_driver_abs_total * 100.0) if float(_v) < 0 and abs(_negative_driver_abs_total) > 0.000001 else 0.0)
                                 )
 
-                                _status_counts = _pf_analysis_df["Status"].value_counts()
-                                _driver_count = max(len(_pf_analysis_df), 1)
+                                _status_counts = _pf_metric_df["Status"].value_counts()
+                                _driver_count = max(len(_pf_metric_df), 1)
                                 _overspend_share = float(_status_counts.get("Overspending", 0)) / _driver_count * 100.0
                                 _underspend_share = float(_status_counts.get("Underspending", 0)) / _driver_count * 100.0
                                 _on_track_share = float(_status_counts.get("On track (+/-5%)", 0)) / _driver_count * 100.0
@@ -1789,7 +2075,7 @@ if page == "🏠 1. Dashboard":
                                 _kpi_cols = st.columns(5)
                                 _kpi_cols[0].metric(f"{_summary_scope_label} Budget Total", _fmt_million_eur(_pf_budget_total_summary))
                                 _kpi_cols[1].metric(f"{_summary_scope_label} Forecast EAC", _fmt_million_eur(_pf_forecast_eac_total_summary))
-                                _kpi_cols[2].metric("Gap vs Budget", _fmt_million_eur(_pf_gap_summary), f"{_pf_gap_pct:+.1f}%")
+                                _kpi_cols[2].metric("Gap vs Budget", _fmt_million_eur(_pf_gap_summary), f"{_pf_gap_pct:+.1f}%", delta_color="inverse")
                                 _kpi_cols[3].metric("Positive Drivers", _fmt_million_eur(_positive_total))
                                 _kpi_cols[4].metric("Negative Drivers", _fmt_million_eur(_negative_total))
 
@@ -1806,9 +2092,160 @@ if page == "🏠 1. Dashboard":
                                         f"offset against {_fmt_million_eur(_positive_total)} of local overspending drivers."
                                     )
 
-                                if _data_quality_notes:
-                                    with st.expander(f"Data quality notes ({len(_data_quality_notes)})", expanded=False):
-                                        st.dataframe(pd.DataFrame(_data_quality_notes), hide_index=True, use_container_width=True)
+                                st.divider()
+
+                                _pf_prognosis_total_summary = float(pd.to_numeric(_pf_metric_df["Prognosis (YTD actuals) (€)"], errors="coerce").fillna(0.0).sum())
+                                _pf_prognosis_gap_summary = _pf_prognosis_total_summary - _pf_budget_total_summary
+                                _pf_prognosis_gap_pct = (_pf_prognosis_gap_summary / _pf_budget_total_summary * 100.0) if abs(_pf_budget_total_summary) > 0.000001 else 0.0
+                                _prog_pos_drivers_exec = _pf_metric_df[_pf_metric_df[_prognosis_gap_col] > 0]
+                                _prog_neg_drivers_exec = _pf_metric_df[_pf_metric_df[_prognosis_gap_col] < 0]
+                                _prog_positive_total_exec = float(pd.to_numeric(_prog_pos_drivers_exec[_prognosis_gap_col], errors="coerce").fillna(0.0).sum()) if not _prog_pos_drivers_exec.empty else 0.0
+                                _prog_negative_total_exec = float(pd.to_numeric(_prog_neg_drivers_exec[_prognosis_gap_col], errors="coerce").fillna(0.0).sum()) if not _prog_neg_drivers_exec.empty else 0.0
+                                _prog_negative_abs_exec = abs(_prog_negative_total_exec)
+
+                                _kpi_prog_cols = st.columns(5)
+                                _kpi_prog_cols[0].metric(f"{_summary_scope_label} Budget Total", _fmt_million_eur(_pf_budget_total_summary))
+                                _kpi_prog_cols[1].metric(f"{_summary_scope_label} Prognosis (YTD actuals)", _fmt_million_eur(_pf_prognosis_total_summary))
+                                _kpi_prog_cols[2].metric("Gap vs Budget (Prognosis)", _fmt_million_eur(_pf_prognosis_gap_summary), f"{_pf_prognosis_gap_pct:+.1f}%", delta_color="inverse")
+                                _kpi_prog_cols[3].metric("Positive Drivers", _fmt_million_eur(_prog_positive_total_exec))
+                                _kpi_prog_cols[4].metric("Negative Drivers", _fmt_million_eur(_prog_negative_total_exec))
+
+                                if _pf_prognosis_gap_summary > 0:
+                                    st.markdown(
+                                        f"**Executive message (Prognosis):** {_summary_scope_label} Prognosis (YTD actuals) is {_fmt_million_eur(_pf_prognosis_gap_summary)} above budget "
+                                        f"({_pf_prognosis_gap_pct:.1f}% over budget). Positive gap drivers total {_fmt_million_eur(_prog_positive_total_exec)}, "
+                                        f"partly offset by {_fmt_million_eur(_prog_negative_abs_exec)} of underspending drivers."
+                                    )
+                                else:
+                                    st.markdown(
+                                        f"**Executive message (Prognosis):** {_summary_scope_label} Prognosis (YTD actuals) is {_fmt_million_eur(abs(_pf_prognosis_gap_summary))} below budget "
+                                        f"({_pf_prognosis_gap_pct:.1f}% versus budget). Negative gap drivers total {_fmt_million_eur(_prog_negative_abs_exec)}, "
+                                        f"offset against {_fmt_million_eur(_prog_positive_total_exec)} of local overspending drivers."
+                                    )
+
+                                st.divider()
+
+                                _pf_rmit_total_summary = float(pd.to_numeric(_pf_metric_df["Risk-mitigated Forecast EAC (€)"], errors="coerce").fillna(0.0).sum())
+                                _pf_rmit_gap_summary = _pf_rmit_total_summary - _pf_budget_total_summary
+                                _pf_rmit_gap_pct = (_pf_rmit_gap_summary / _pf_budget_total_summary * 100.0) if abs(_pf_budget_total_summary) > 0.000001 else 0.0
+                                _rmit_pos_drivers_exec = _pf_metric_df[_pf_metric_df[_risk_mitigated_gap_col] > 0]
+                                _rmit_neg_drivers_exec = _pf_metric_df[_pf_metric_df[_risk_mitigated_gap_col] < 0]
+                                _rmit_positive_total_exec = float(pd.to_numeric(_rmit_pos_drivers_exec[_risk_mitigated_gap_col], errors="coerce").fillna(0.0).sum()) if not _rmit_pos_drivers_exec.empty else 0.0
+                                _rmit_negative_total_exec = float(pd.to_numeric(_rmit_neg_drivers_exec[_risk_mitigated_gap_col], errors="coerce").fillna(0.0).sum()) if not _rmit_neg_drivers_exec.empty else 0.0
+                                _rmit_negative_abs_exec = abs(_rmit_negative_total_exec)
+
+                                _kpi_rmit_cols = st.columns(5)
+                                _kpi_rmit_cols[0].metric(f"{_summary_scope_label} Budget Total", _fmt_million_eur(_pf_budget_total_summary))
+                                _kpi_rmit_cols[1].metric(f"{_summary_scope_label} Risk-mitigated Forecast EAC", _fmt_million_eur(_pf_rmit_total_summary))
+                                _kpi_rmit_cols[2].metric("Gap vs Budget (Risk-mitigated)", _fmt_million_eur(_pf_rmit_gap_summary), f"{_pf_rmit_gap_pct:+.1f}%", delta_color="inverse")
+                                _kpi_rmit_cols[3].metric("Positive Drivers", _fmt_million_eur(_rmit_positive_total_exec))
+                                _kpi_rmit_cols[4].metric("Negative Drivers", _fmt_million_eur(_rmit_negative_total_exec))
+
+                                if _pf_rmit_gap_summary > 0:
+                                    st.markdown(
+                                        f"**Executive message (Risk-mitigated):** {_summary_scope_label} Risk-mitigated Forecast EAC is {_fmt_million_eur(_pf_rmit_gap_summary)} above budget "
+                                        f"({_pf_rmit_gap_pct:.1f}% over budget). Positive gap drivers total {_fmt_million_eur(_rmit_positive_total_exec)}, "
+                                        f"partly offset by {_fmt_million_eur(_rmit_negative_abs_exec)} of underspending drivers."
+                                    )
+                                else:
+                                    st.markdown(
+                                        f"**Executive message (Risk-mitigated):** {_summary_scope_label} Risk-mitigated Forecast EAC is {_fmt_million_eur(abs(_pf_rmit_gap_summary))} below budget "
+                                        f"({_pf_rmit_gap_pct:.1f}% versus budget). Negative gap drivers total {_fmt_million_eur(_rmit_negative_abs_exec)}, "
+                                        f"offset against {_fmt_million_eur(_rmit_positive_total_exec)} of local overspending drivers."
+                                    )
+
+                                with st.expander(
+                                    f"Driver groups ({len(_pf_driver_group_rows)} group{'s' if len(_pf_driver_group_rows) != 1 else ''})",
+                                    expanded=False,
+                                ):
+                                    st.caption(
+                                        "Grouping is exclusive per driver key: Project MCR # + Driver + Resource group."
+                                    )
+                                    _group_cols = st.columns([1.1, 1.0])
+                                    with _group_cols[0]:
+                                        if _pf_driver_group_rows:
+                                            _group_choice_ids = [0] + [int(_g.get("id") or 0) for _g in _pf_driver_group_rows]
+                                            _group_choice_labels = {0: "(new group)"}
+                                            for _g in _pf_driver_group_rows:
+                                                _group_choice_labels[int(_g.get("id") or 0)] = f"{_g.get('group_name') or '(unnamed)'} ({int(_g.get('member_count') or 0)} drivers)"
+                                            _selected_group_id = st.selectbox(
+                                                "Existing groups",
+                                                options=_group_choice_ids,
+                                                format_func=lambda _gid: _group_choice_labels.get(int(_gid), str(_gid)),
+                                                key=f"pf_driver_group_select_{_cmp_proj['id']}",
+                                            )
+                                        else:
+                                            _selected_group_id = 0
+                                            st.info("No driver groups yet. Create the first one below.")
+                                    _selected_group_name = ""
+                                    _selected_group_keys = []
+                                    if _selected_group_id:
+                                        _selected_group_name = _pf_driver_group_name_by_id.get(int(_selected_group_id), "")
+                                        _selected_group_keys = list(_pf_driver_group_members_by_group_id.get(int(_selected_group_id), []))
+
+                                    _grouped_keys_other_groups = {
+                                        _pf_driver_key_from_row(_row)
+                                        for _row in _pf_metric_df.to_dict("records")
+                                        if int(_row.get("__group_id") or 0) and int(_row.get("__group_id") or 0) != int(_selected_group_id or 0)
+                                    }
+                                    _driver_key_options = []
+                                    for _row in _pf_analysis_df.sort_values(_gap_col, ascending=False).to_dict("records"):
+                                        _key = _pf_driver_key_from_row(_row)
+                                        if _key in _grouped_keys_other_groups:
+                                            continue
+                                        _driver_key_options.append(_key)
+                                    if _selected_group_id:
+                                        for _key in _selected_group_keys:
+                                            if _key not in _driver_key_options:
+                                                _driver_key_options.append(_key)
+                                    _driver_key_options = list(dict.fromkeys(_driver_key_options))
+
+                                    with st.form(key=f"pf_driver_group_form_{_cmp_proj['id']}_{int(_selected_group_id or 0)}"):
+                                        _group_name_value = st.text_input("Group name", value=_selected_group_name if _selected_group_id else "", placeholder="e.g. VCS Complete Picture")
+                                        _selected_driver_keys = st.multiselect(
+                                            "Add drivers to group",
+                                            options=_driver_key_options,
+                                            default=_selected_group_keys,
+                                            format_func=_pf_driver_key_label,
+                                        )
+                                        _save_group = st.form_submit_button("Save grouping")
+                                        if _save_group:
+                                            if not str(_group_name_value or "").strip():
+                                                st.error("Please enter a group name.")
+                                            elif not _selected_driver_keys:
+                                                st.error("Please select at least one driver.")
+                                            else:
+                                                try:
+                                                    if int(_selected_group_id or 0) > 0:
+                                                        db.update_driver_group(int(_selected_group_id), _cmp_proj["id"], _group_name_value, _selected_driver_keys)
+                                                    else:
+                                                        db.create_driver_group(_cmp_proj["id"], _group_name_value, _selected_driver_keys)
+                                                    st.rerun()
+                                                except ValueError as _exc:
+                                                    st.error(str(_exc))
+                                    if int(_selected_group_id or 0) > 0:
+                                        _del_col1, _del_col2 = st.columns([1, 3])
+                                        with _del_col1:
+                                            if st.button("Delete", key=f"pf_driver_group_delete_{_cmp_proj['id']}_{_selected_group_id}"):
+                                                db.delete_driver_group(int(_selected_group_id))
+                                                st.rerun()
+                                        with _del_col2:
+                                            st.caption("Deleting keeps the drivers and returns them to the ungrouped list.")
+                                    if _pf_driver_group_rows:
+                                        st.dataframe(
+                                            pd.DataFrame(
+                                                [
+                                                    {
+                                                        "Group": _g.get("group_name"),
+                                                        "Members": int(_g.get("member_count") or 0),
+                                                        "Updated": _g.get("updated_at"),
+                                                    }
+                                                    for _g in _pf_driver_group_rows
+                                                ]
+                                            ),
+                                            hide_index=True,
+                                            use_container_width=True,
+                                        )
 
                                 st.caption(
                                     f"Driver health: {_overspend_share:.1f}% overspending, {_underspend_share:.1f}% underspending, "
@@ -1821,10 +2258,14 @@ if page == "🏠 1. Dashboard":
                                     .sort_values(_gap_col, ascending=False)
                                 )
                                 _mcr_pareto["Status"] = _mcr_pareto.apply(_pf_gap_status, axis=1)
-                                _overspending_drivers = _pf_analysis_df[_pf_analysis_df["Status"] == "Overspending"].copy()
-                                _underspending_drivers = _pf_analysis_df[_pf_analysis_df["Status"] == "Underspending"].copy()
+                                _overspending_drivers = _pf_metric_df[_pf_metric_df["Status"] == "Overspending"].copy()
+                                _underspending_drivers = _pf_metric_df[_pf_metric_df["Status"] == "Underspending"].copy()
                                 _driver_pareto_over = _overspending_drivers.sort_values(_gap_col, ascending=False).head(5)
                                 _driver_pareto_under = _underspending_drivers.assign(**{"Underspending (€)": _underspending_drivers[_gap_col].abs()}).sort_values("Underspending (€)", ascending=False).head(5)
+                                _top5_over_total = float(pd.to_numeric(_driver_pareto_over[_gap_col], errors="coerce").fillna(0.0).sum()) if not _driver_pareto_over.empty else 0.0
+                                _top5_under_total = float(pd.to_numeric(_driver_pareto_under[_gap_col], errors="coerce").fillna(0.0).abs().sum()) if not _driver_pareto_under.empty else 0.0
+                                _top5_over_pct = (_top5_over_total / _positive_total * 100.0) if abs(_positive_total) > 0.000001 else 0.0
+                                _top5_under_pct = (_top5_under_total / _negative_driver_abs_total * 100.0) if abs(_negative_driver_abs_total) > 0.000001 else 0.0
 
                                 if _mcr_pareto.empty:
                                     st.info("No selected Project No. rows available.")
@@ -1854,7 +2295,7 @@ if page == "🏠 1. Dashboard":
                                         y="Driver Label",
                                         orientation="h",
                                         text=_gap_col,
-                                        title=f"Top 5 {_summary_scope_label} Overspending Drivers",
+                                        title=f"Top 5 Over Drivers ({_top5_over_pct:.1f}% of total over)",
                                         color_discrete_sequence=["#D62728"],
                                     )
                                     _fig_driver.update_traces(texttemplate="€ %{text:,.0f}", textposition="outside", cliponaxis=False)
@@ -1872,12 +2313,173 @@ if page == "🏠 1. Dashboard":
                                         y="Driver Label",
                                         orientation="h",
                                         text="Underspending (€)",
-                                        title=f"Top 5 {_summary_scope_label} Underspending Drivers",
+                                        title=f"Top 5 Under Drivers ({_top5_under_pct:.1f}% of total under)",
                                         color_discrete_sequence=["#2E8B57"],
                                     )
                                     _fig_driver_under.update_traces(texttemplate="€ %{text:,.0f}", textposition="outside", cliponaxis=False)
                                     _fig_driver_under.update_layout(height=360, xaxis_title="Underspending (Budget - Forecast EAC)", yaxis_title="Driver")
                                     _pa2.plotly_chart(_fig_driver_under, use_container_width=True)
+
+                                st.caption(
+                                    f"Top 5 contribution: overspending {_top5_over_pct:.1f}% of total overspending; "
+                                    f"underspending {_top5_under_pct:.1f}% of total underspending."
+                                )
+
+                                _show_mitigated_top5 = st.toggle(
+                                    "Show mitigated scenario (Approved+Planned)",
+                                    value=False,
+                                    key=f"dash_top5_mitigated_toggle__{_cmp_proj['id']}__{_summary_scope_label}",
+                                )
+                                if _show_mitigated_top5:
+                                    _mit_col = "Risk mitigation coverage approved+planned (€)"
+                                    _top5_over_mitigated_df = _driver_pareto_over.copy()
+                                    _top5_over_mitigated_df["Current Gap (€)"] = pd.to_numeric(_top5_over_mitigated_df[_gap_col], errors="coerce").fillna(0.0)
+                                    _top5_over_mitigated_df["Mitigation Applied (€)"] = _top5_over_mitigated_df.apply(
+                                        lambda _r: min(float(_r.get("Current Gap (€)", 0.0) or 0.0), max(float(_r.get(_mit_col, 0.0) or 0.0), 0.0)),
+                                        axis=1,
+                                    )
+                                    _top5_over_mitigated_df["After Mitigation (€)"] = (_top5_over_mitigated_df["Current Gap (€)"] - _top5_over_mitigated_df["Mitigation Applied (€)"]).clip(lower=0.0)
+                                    _top5_over_total_current = float(pd.to_numeric(_top5_over_mitigated_df["Current Gap (€)"], errors="coerce").fillna(0.0).sum()) if not _top5_over_mitigated_df.empty else 0.0
+                                    _top5_over_total_mitigated = float(pd.to_numeric(_top5_over_mitigated_df["Mitigation Applied (€)"], errors="coerce").fillna(0.0).sum()) if not _top5_over_mitigated_df.empty else 0.0
+                                    _top5_over_mitigation_pct = (_top5_over_total_mitigated / _top5_over_total_current * 100.0) if abs(_top5_over_total_current) > 0.000001 else 0.0
+
+                                    st.metric("Top 5 Over coverage by mitigation", f"{_top5_over_mitigation_pct:.1f}%")
+
+                                    if _top5_over_mitigated_df.empty:
+                                        st.info("No overspending drivers available for mitigated scenario.")
+                                    else:
+                                        _top5_over_mitigated_df["Driver Label"] = _top5_over_mitigated_df.apply(lambda _r: f"{_r['Project MCR #']} | {_r['Driver']}", axis=1)
+                                        _top5_over_dual = _top5_over_mitigated_df[["Driver Label", "Current Gap (€)", "After Mitigation (€)"]].copy()
+                                        _top5_over_dual = _top5_over_dual.sort_values("Current Gap (€)", ascending=True)
+                                        _top5_over_dual_long = _top5_over_dual.melt(
+                                            id_vars=["Driver Label"],
+                                            value_vars=["Current Gap (€)", "After Mitigation (€)"],
+                                            var_name="Series",
+                                            value_name="Amount (€)",
+                                        )
+                                        _fig_top5_mitigated = px.bar(
+                                            _top5_over_dual_long,
+                                            x="Amount (€)",
+                                            y="Driver Label",
+                                            color="Series",
+                                            barmode="group",
+                                            orientation="h",
+                                            title="Top 5 Over Drivers - Current vs After Mitigation",
+                                            color_discrete_map={"Current Gap (€)": "#D62728", "After Mitigation (€)": "#F39C12"},
+                                        )
+                                        _fig_top5_mitigated.update_traces(texttemplate="€ %{x:,.0f}", textposition="outside", cliponaxis=False)
+                                        _fig_top5_mitigated.update_layout(height=380, xaxis_title="Gap (Forecast EAC vs Budget)", yaxis_title="Driver")
+                                        st.plotly_chart(_fig_top5_mitigated, use_container_width=True)
+
+                                st.markdown("**Top 5 drivers by Prognosis gap (YTD actuals vs Budget):**")
+                                _prog_overspending_drivers = _pf_metric_df[_pf_metric_df[_prognosis_gap_col] > 0].copy()
+                                _prog_underspending_drivers = _pf_metric_df[_pf_metric_df[_prognosis_gap_col] < 0].copy()
+                                _prog_driver_pareto_over = _prog_overspending_drivers.sort_values(_prognosis_gap_col, ascending=False).head(5)
+                                _prog_driver_pareto_under = _prog_underspending_drivers.assign(**{"Underspending (€)": _prog_underspending_drivers[_prognosis_gap_col].abs()}).sort_values("Underspending (€)", ascending=False).head(5)
+
+                                _prog_positive_total = float(pd.to_numeric(_prog_overspending_drivers[_prognosis_gap_col], errors="coerce").fillna(0.0).sum()) if not _prog_overspending_drivers.empty else 0.0
+                                _prog_negative_total_abs = float(pd.to_numeric(_prog_underspending_drivers[_prognosis_gap_col], errors="coerce").fillna(0.0).abs().sum()) if not _prog_underspending_drivers.empty else 0.0
+                                _prog_top5_over_total = float(pd.to_numeric(_prog_driver_pareto_over[_prognosis_gap_col], errors="coerce").fillna(0.0).sum()) if not _prog_driver_pareto_over.empty else 0.0
+                                _prog_top5_under_total = float(pd.to_numeric(_prog_driver_pareto_under[_prognosis_gap_col], errors="coerce").fillna(0.0).abs().sum()) if not _prog_driver_pareto_under.empty else 0.0
+                                _prog_top5_over_pct = (_prog_top5_over_total / _prog_positive_total * 100.0) if abs(_prog_positive_total) > 0.000001 else 0.0
+                                _prog_top5_under_pct = (_prog_top5_under_total / _prog_negative_total_abs * 100.0) if abs(_prog_negative_total_abs) > 0.000001 else 0.0
+
+                                _pb1, _pb2 = st.columns(2)
+                                if _prog_driver_pareto_over.empty:
+                                    _pb1.info("No prognosis driver is above budget.")
+                                else:
+                                    _prog_driver_pareto_over = _prog_driver_pareto_over.copy()
+                                    _prog_driver_pareto_over["Driver Label"] = _prog_driver_pareto_over.apply(lambda _r: f"{_r['Project MCR #']} | {_r['Driver']}", axis=1)
+                                    _fig_prog_over = px.bar(
+                                        _prog_driver_pareto_over.sort_values(_prognosis_gap_col, ascending=True),
+                                        x=_prognosis_gap_col,
+                                        y="Driver Label",
+                                        orientation="h",
+                                        text=_prognosis_gap_col,
+                                        title=f"Top 5 Over Drivers - Prognosis ({_prog_top5_over_pct:.1f}% of total over)",
+                                        color_discrete_sequence=["#D62728"],
+                                    )
+                                    _fig_prog_over.update_traces(texttemplate="€ %{text:,.0f}", textposition="outside", cliponaxis=False)
+                                    _fig_prog_over.update_layout(height=360, xaxis_title="Gap (Prognosis vs Budget)", yaxis_title="Driver")
+                                    _pb1.plotly_chart(_fig_prog_over, use_container_width=True)
+
+                                if _prog_driver_pareto_under.empty:
+                                    _pb2.info("No prognosis driver is below budget.")
+                                else:
+                                    _prog_driver_pareto_under = _prog_driver_pareto_under.copy()
+                                    _prog_driver_pareto_under["Driver Label"] = _prog_driver_pareto_under.apply(lambda _r: f"{_r['Project MCR #']} | {_r['Driver']}", axis=1)
+                                    _fig_prog_under = px.bar(
+                                        _prog_driver_pareto_under.sort_values("Underspending (€)", ascending=True),
+                                        x="Underspending (€)",
+                                        y="Driver Label",
+                                        orientation="h",
+                                        text="Underspending (€)",
+                                        title=f"Top 5 Under Drivers - Prognosis ({_prog_top5_under_pct:.1f}% of total under)",
+                                        color_discrete_sequence=["#2E8B57"],
+                                    )
+                                    _fig_prog_under.update_traces(texttemplate="€ %{text:,.0f}", textposition="outside", cliponaxis=False)
+                                    _fig_prog_under.update_layout(height=360, xaxis_title="Underspending (Budget - Prognosis)", yaxis_title="Driver")
+                                    _pb2.plotly_chart(_fig_prog_under, use_container_width=True)
+
+                                st.caption(
+                                    f"Prognosis Top 5 contribution: overspending {_prog_top5_over_pct:.1f}% of total overspending; "
+                                    f"underspending {_prog_top5_under_pct:.1f}% of total underspending."
+                                )
+
+                                st.markdown("**Top 5 drivers by Risk-mitigated Forecast EAC gap vs Budget:**")
+                                _rmit_overspending_drivers = _pf_metric_df[_pf_metric_df[_risk_mitigated_gap_col] > 0].copy()
+                                _rmit_underspending_drivers = _pf_metric_df[_pf_metric_df[_risk_mitigated_gap_col] < 0].copy()
+                                _rmit_driver_pareto_over = _rmit_overspending_drivers.sort_values(_risk_mitigated_gap_col, ascending=False).head(5)
+                                _rmit_driver_pareto_under = _rmit_underspending_drivers.assign(**{"Risk-mit. Underspending (€)": _rmit_underspending_drivers[_risk_mitigated_gap_col].abs()}).sort_values("Risk-mit. Underspending (€)", ascending=False).head(5)
+
+                                _rmit_positive_total = float(pd.to_numeric(_rmit_overspending_drivers[_risk_mitigated_gap_col], errors="coerce").fillna(0.0).sum()) if not _rmit_overspending_drivers.empty else 0.0
+                                _rmit_negative_total_abs = float(pd.to_numeric(_rmit_underspending_drivers[_risk_mitigated_gap_col], errors="coerce").fillna(0.0).abs().sum()) if not _rmit_underspending_drivers.empty else 0.0
+                                _rmit_top5_over_total = float(pd.to_numeric(_rmit_driver_pareto_over[_risk_mitigated_gap_col], errors="coerce").fillna(0.0).sum()) if not _rmit_driver_pareto_over.empty else 0.0
+                                _rmit_top5_under_total = float(pd.to_numeric(_rmit_driver_pareto_under[_risk_mitigated_gap_col], errors="coerce").fillna(0.0).abs().sum()) if not _rmit_driver_pareto_under.empty else 0.0
+                                _rmit_top5_over_pct = (_rmit_top5_over_total / _rmit_positive_total * 100.0) if abs(_rmit_positive_total) > 0.000001 else 0.0
+                                _rmit_top5_under_pct = (_rmit_top5_under_total / _rmit_negative_total_abs * 100.0) if abs(_rmit_negative_total_abs) > 0.000001 else 0.0
+
+                                _pc1, _pc2 = st.columns(2)
+                                if _rmit_driver_pareto_over.empty:
+                                    _pc1.info("No risk-mitigated driver is above budget.")
+                                else:
+                                    _rmit_driver_pareto_over = _rmit_driver_pareto_over.copy()
+                                    _rmit_driver_pareto_over["Driver Label"] = _rmit_driver_pareto_over.apply(lambda _r: f"{_r['Project MCR #']} | {_r['Driver']}", axis=1)
+                                    _fig_rmit_over = px.bar(
+                                        _rmit_driver_pareto_over.sort_values(_risk_mitigated_gap_col, ascending=True),
+                                        x=_risk_mitigated_gap_col,
+                                        y="Driver Label",
+                                        orientation="h",
+                                        text=_risk_mitigated_gap_col,
+                                        title=f"Top 5 Over Drivers – Risk-mitigated ({_rmit_top5_over_pct:.1f}% of total over)",
+                                        color_discrete_sequence=["#D62728"],
+                                    )
+                                    _fig_rmit_over.update_traces(texttemplate="€ %{text:,.0f}", textposition="outside", cliponaxis=False)
+                                    _fig_rmit_over.update_layout(height=360, xaxis_title="Gap (Risk-mitigated Forecast EAC vs Budget)", yaxis_title="Driver")
+                                    _pc1.plotly_chart(_fig_rmit_over, use_container_width=True)
+
+                                if _rmit_driver_pareto_under.empty:
+                                    _pc2.info("No risk-mitigated driver is below budget.")
+                                else:
+                                    _rmit_driver_pareto_under = _rmit_driver_pareto_under.copy()
+                                    _rmit_driver_pareto_under["Driver Label"] = _rmit_driver_pareto_under.apply(lambda _r: f"{_r['Project MCR #']} | {_r['Driver']}", axis=1)
+                                    _fig_rmit_under = px.bar(
+                                        _rmit_driver_pareto_under.sort_values("Risk-mit. Underspending (€)", ascending=True),
+                                        x="Risk-mit. Underspending (€)",
+                                        y="Driver Label",
+                                        orientation="h",
+                                        text="Risk-mit. Underspending (€)",
+                                        title=f"Top 5 Under Drivers – Risk-mitigated ({_rmit_top5_under_pct:.1f}% of total under)",
+                                        color_discrete_sequence=["#2E8B57"],
+                                    )
+                                    _fig_rmit_under.update_traces(texttemplate="€ %{text:,.0f}", textposition="outside", cliponaxis=False)
+                                    _fig_rmit_under.update_layout(height=360, xaxis_title="Underspending (Budget - Risk-mitigated Forecast EAC)", yaxis_title="Driver")
+                                    _pc2.plotly_chart(_fig_rmit_under, use_container_width=True)
+
+                                st.caption(
+                                    f"Risk-mitigated Top 5 contribution: overspending {_rmit_top5_over_pct:.1f}% of total overspending; "
+                                    f"underspending {_rmit_top5_under_pct:.1f}% of total underspending."
+                                )
 
                                 _main_driver_parts = []
                                 if not _driver_pareto_over.empty:
@@ -1900,26 +2502,29 @@ if page == "🏠 1. Dashboard":
                                     )
 
                                 _pf_table_cols = [
-                                        "Project MCR #",
-                                        "Driver",
-                                        "Resource group",
-                                        "Status",
-                                        "Budget (€)",
-                                        "YTD Actual (€)",
-                                        "Prognosis (YTD actuals) (€)",
-                                        _prognosis_gap_col,
+                                    "Project MCR #",
+                                    "Driver",
+                                    "Cost type",
+                                    "Organization",
+                                    "Resource group",
+                                    "Row type",
+                                    "Status",
+                                    "Budget (€)",
+                                    "YTD Actual (€)",
+                                    "Prognosis (YTD actuals) (€)",
+                                    _prognosis_gap_col,
                                     "Forecast EAC (€)",
-                                        _gap_col,
-                                        _gap_pct_col,
-                                        _driver_contrib_col,
+                                    _gap_col,
+                                    _gap_pct_col,
+                                    _driver_contrib_col,
                                     "Risk mitigation coverage (€)",
                                     "Risk mitigation implementation status",
                                     "Risk-mitigated Forecast EAC (€)",
-                                        _risk_mitigated_gap_col,
-                                    ]
-                                _pf_table_df = _pf_analysis_df.sort_values(_gap_col, ascending=False)[_pf_table_cols].copy()
+                                    _risk_mitigated_gap_col,
+                                ]
+                                _pf_table_df = _pf_display_df[_pf_table_cols].copy()
                                 _table_status_values = []
-                                for _status_text in _pf_analysis_df.get("Risk mitigation implementation status", pd.Series(dtype=str)).fillna("").tolist():
+                                for _status_text in _pf_metric_df.get("Risk mitigation implementation status", pd.Series(dtype=str)).fillna("").tolist():
                                     for _status_part in str(_status_text or "").split(","):
                                         _clean = str(_status_part or "").strip().lower()
                                         if _clean:
@@ -1927,22 +2532,25 @@ if page == "🏠 1. Dashboard":
                                 _total_row = {
                                     "Project MCR #": "TOTAL",
                                     "Driver": "",
+                                    "Cost type": "",
+                                    "Organization": "",
                                     "Resource group": "",
+                                    "Row type": "Summary",
                                     "Status": "TOTAL",
                                     "Budget (€)": _pf_budget_total_summary,
-                                    "YTD Actual (€)": float(pd.to_numeric(_pf_analysis_df["YTD Actual (€)"], errors="coerce").fillna(0.0).sum()),
-                                    "Prognosis (YTD actuals) (€)": float(pd.to_numeric(_pf_analysis_df["Prognosis (YTD actuals) (€)"], errors="coerce").fillna(0.0).sum()),
-                                    _prognosis_gap_col: float(pd.to_numeric(_pf_analysis_df[_prognosis_gap_col], errors="coerce").fillna(0.0).sum()),
+                                    "YTD Actual (€)": float(pd.to_numeric(_pf_metric_df["YTD Actual (€)"], errors="coerce").fillna(0.0).sum()),
+                                    "Prognosis (YTD actuals) (€)": float(pd.to_numeric(_pf_metric_df["Prognosis (YTD actuals) (€)"], errors="coerce").fillna(0.0).sum()),
+                                    _prognosis_gap_col: float(pd.to_numeric(_pf_metric_df[_prognosis_gap_col], errors="coerce").fillna(0.0).sum()),
                                     "Forecast EAC (€)": _pf_forecast_eac_total_summary,
                                     _gap_col: _pf_gap_summary,
                                     _gap_pct_col: _pf_gap_pct,
                                     _driver_contrib_col: None,
-                                    "Risk mitigation coverage (€)": float(pd.to_numeric(_pf_analysis_df["Risk mitigation coverage (€)"], errors="coerce").fillna(0.0).sum()),
+                                    "Risk mitigation coverage (€)": float(pd.to_numeric(_pf_metric_df["Risk mitigation coverage (€)"], errors="coerce").fillna(0.0).sum()),
                                     "Risk mitigation implementation status": _pf_format_mitigation_statuses(_table_status_values),
-                                    "Risk-mitigated Forecast EAC (€)": _pf_forecast_eac_total_summary - float(pd.to_numeric(_pf_analysis_df["Risk mitigation coverage (€)"], errors="coerce").fillna(0.0).sum()),
+                                    "Risk-mitigated Forecast EAC (€)": _pf_forecast_eac_total_summary - float(pd.to_numeric(_pf_metric_df["Risk mitigation coverage (€)"], errors="coerce").fillna(0.0).sum()),
                                     _risk_mitigated_gap_col: (
                                         _pf_forecast_eac_total_summary
-                                        - float(pd.to_numeric(_pf_analysis_df["Risk mitigation coverage (€)"], errors="coerce").fillna(0.0).sum())
+                                        - float(pd.to_numeric(_pf_metric_df["Risk mitigation coverage (€)"], errors="coerce").fillna(0.0).sum())
                                         - _pf_budget_total_summary
                                     ),
                                 }
@@ -1970,6 +2578,11 @@ if page == "🏠 1. Dashboard":
                                         return "color: #0B7A0B; font-weight: 600"
                                     return ""
 
+                                def _pf_group_row_style(_row):
+                                    if str(_row.get("Row type") or "").strip().lower() == "group":
+                                        return ["background-color: #EAF3FF; font-weight: 700"] * len(_row)
+                                    return [""] * len(_row)
+
                                 _pf_styled_table = (
                                     _pf_table_df.style
                                     .format({
@@ -1987,6 +2600,7 @@ if page == "🏠 1. Dashboard":
                                     }, na_rep="")
                                     .map(_pf_status_style, subset=["Status"])
                                     .map(_pf_gap_style, subset=[_gap_col, _prognosis_gap_col, _gap_pct_col, _risk_mitigated_gap_col])
+                                    .apply(_pf_group_row_style, axis=1)
                                 )
 
                                 st.dataframe(
@@ -2036,7 +2650,10 @@ if page == "🏠 1. Dashboard":
                                     _pf_export_detail_cols = [
                                         "Project MCR #",
                                         "Driver",
+                                        "Cost type",
+                                        "Organization",
                                         "Resource group",
+                                        "Row type",
                                         "Status",
                                         "Budget (€)",
                                         "YTD Actual (€)",
@@ -2074,6 +2691,84 @@ if page == "🏠 1. Dashboard":
                                             _cell = _pf_detail_ws.cell(row=_row_idx, column=_col_idx)
                                             if isinstance(_cell.value, (int, float)) and not isinstance(_cell.value, bool):
                                                 _cell.number_format = '0.0"%"'
+
+                                    from openpyxl.styles import PatternFill, Font, Alignment
+
+                                    _header_fill = PatternFill("solid", fgColor="D6E4F0")
+                                    _header_font = Font(bold=True, color="1F2D3D")
+                                    _header_alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                                    _group_fill = PatternFill("solid", fgColor="EAF3FF")
+                                    _total_fill = PatternFill("solid", fgColor="E9ECEF")
+                                    _overspend_fill = PatternFill("solid", fgColor="FDE2E1")
+                                    _underspend_fill = PatternFill("solid", fgColor="DFF3E6")
+                                    _ontrack_fill = PatternFill("solid", fgColor="EEF2F7")
+                                    _group_font = Font(bold=True)
+                                    _total_font = Font(bold=True)
+                                    _status_overspend_font = Font(color="9B1C1C", bold=True)
+                                    _status_underspend_font = Font(color="17633A", bold=True)
+                                    _status_ontrack_font = Font(color="3F4A56", bold=True)
+                                    _gap_pos_font = Font(color="B00020", bold=True)
+                                    _gap_neg_font = Font(color="0B7A0B", bold=True)
+
+                                    _col_index = {str(_header): _idx for _idx, _header in enumerate(_pf_export_detail_df.columns, start=1)}
+                                    _row_type_idx = _col_index.get("Row type")
+                                    _status_idx = _col_index.get("Status")
+                                    _mcr_idx = _col_index.get("Project MCR #")
+                                    _gap_style_cols = [
+                                        _col_index.get(_gap_col),
+                                        _col_index.get(_prognosis_gap_col),
+                                        _col_index.get(_gap_pct_col),
+                                        _col_index.get(_risk_mitigated_gap_col),
+                                    ]
+                                    _gap_style_cols = [_idx for _idx in _gap_style_cols if _idx]
+
+                                    for _col_idx in range(1, len(_pf_export_detail_df.columns) + 1):
+                                        _header_cell = _pf_detail_ws.cell(row=1, column=_col_idx)
+                                        _header_cell.fill = _header_fill
+                                        _header_cell.font = _header_font
+                                        _header_cell.alignment = _header_alignment
+
+                                    for _row_idx in range(2, len(_pf_export_detail_df) + 2):
+                                        _row_type_val = str(_pf_detail_ws.cell(row=_row_idx, column=_row_type_idx).value or "").strip() if _row_type_idx else ""
+                                        _status_val = str(_pf_detail_ws.cell(row=_row_idx, column=_status_idx).value or "").strip() if _status_idx else ""
+                                        _mcr_val = str(_pf_detail_ws.cell(row=_row_idx, column=_mcr_idx).value or "").strip() if _mcr_idx else ""
+
+                                        if _row_type_val.lower() == "group":
+                                            for _col_idx in range(1, len(_pf_export_detail_df.columns) + 1):
+                                                _cell = _pf_detail_ws.cell(row=_row_idx, column=_col_idx)
+                                                _cell.fill = _group_fill
+                                                _cell.font = _group_font
+
+                                        if _mcr_val.upper() == "TOTAL":
+                                            for _col_idx in range(1, len(_pf_export_detail_df.columns) + 1):
+                                                _cell = _pf_detail_ws.cell(row=_row_idx, column=_col_idx)
+                                                _cell.fill = _total_fill
+                                                _cell.font = _total_font
+
+                                        if _status_idx:
+                                            _status_cell = _pf_detail_ws.cell(row=_row_idx, column=_status_idx)
+                                            if _status_val == "Overspending":
+                                                _status_cell.fill = _overspend_fill
+                                                _status_cell.font = _status_overspend_font
+                                            elif _status_val == "Underspending":
+                                                _status_cell.fill = _underspend_fill
+                                                _status_cell.font = _status_underspend_font
+                                            elif _status_val == "On track (+/-5%)":
+                                                _status_cell.fill = _ontrack_fill
+                                                _status_cell.font = _status_ontrack_font
+                                            elif _status_val == "TOTAL":
+                                                _status_cell.fill = _total_fill
+                                                _status_cell.font = _total_font
+
+                                        for _col_idx in _gap_style_cols:
+                                            _gap_cell = _pf_detail_ws.cell(row=_row_idx, column=_col_idx)
+                                            _val = _gap_cell.value
+                                            if isinstance(_val, (int, float)) and not isinstance(_val, bool):
+                                                if _val > 0:
+                                                    _gap_cell.font = _gap_pos_font
+                                                elif _val < 0:
+                                                    _gap_cell.font = _gap_neg_font
+
                                     _pf_detail_ws.freeze_panes = "A2"
                                     _pf_detail_ws.auto_filter.ref = _pf_detail_ws.dimensions
                                     for _col in _pf_detail_ws.columns:
@@ -2595,6 +3290,7 @@ if page == "🏠 1. Dashboard":
         with st.expander("⚠️ 1.7 Financial Risks Summary", expanded=False):
             _risk_summary_rows = []
             _risk_detail_rows = []
+            _risk_pa_summary_rows = []
             _approved_mitigation_mcrs = [
                 "BM-00110021_002",
                 "BM-00110021_003",
@@ -2622,12 +3318,16 @@ if page == "🏠 1. Dashboard":
                         _r_cur = _r_cur.replace(month=_r_cur.month + 1)
 
                 _rb = db.compute_project_financial_risk_monthly(_p["id"], _risk_months)
+                _planned_approved_by_risk = {}
                 for _risk_mapping in db.list_financial_risk_mappings(_p["id"]):
                     _mitigation_status = str(_risk_mapping.get("mitigation_status") or "planned").strip().lower() or "planned"
                     if _mitigation_status == "implemented":
                         _mitigation_status = "approved"
                     elif _mitigation_status == "included_in_plan":
                         _mitigation_status = "planned"
+                    if _mitigation_status in {"approved", "planned"}:
+                        _risk_id = int(_risk_mapping.get("risk_id") or 0)
+                        _planned_approved_by_risk[_risk_id] = _planned_approved_by_risk.get(_risk_id, 0.0) + float(_risk_mapping.get("covered_amount") or 0.0)
                     if _mitigation_status != "approved":
                         continue
                     _mapped_mcr = _canonical_project_mcr(_risk_mapping.get("mapped_mcr")) or "(blank)"
@@ -2643,6 +3343,14 @@ if page == "🏠 1. Dashboard":
                 _initial_total = float(sum(float(_r.get("total_initial_amount") or 0.0) for _r in _risk_rows))
                 _remaining_total = float(sum(float(_r.get("remaining_amount") or 0.0) for _r in _risk_rows))
                 _covered_total = float(max(0.0, _initial_total - _remaining_total))
+                _planned_approved_total = 0.0
+                _planned_approved_remaining_total = 0.0
+                for _r in _risk_rows:
+                    _r_id = int(_r.get("id") or 0)
+                    _r_initial_total = float(_r.get("total_initial_amount") or 0.0)
+                    _r_planned_approved = min(float(_planned_approved_by_risk.get(_r_id, 0.0) or 0.0), _r_initial_total)
+                    _planned_approved_total += _r_planned_approved
+                    _planned_approved_remaining_total += max(_r_initial_total - _r_planned_approved, 0.0)
                 _coverage_pct = (_covered_total / _initial_total * 100.0) if _initial_total > 0 else 0.0
                 _fully = sum(1 for _r in _risk_rows if str(_r.get("risk_status") or "") == "fully covered")
                 _partial = sum(1 for _r in _risk_rows if str(_r.get("risk_status") or "") == "partially covered")
@@ -2677,14 +3385,29 @@ if page == "🏠 1. Dashboard":
                         "Coverage (%)": _coverage_pct,
                     }
                 )
+                _risk_pa_summary_rows.append(
+                    {
+                        "Project": _p.get("name") or "",
+                        "Initial risk (€)": _initial_total,
+                        "Planned+Approved mitigation (€)": _planned_approved_total,
+                        "Uncovered risk after planned+approved (€)": _planned_approved_remaining_total,
+                    }
+                )
 
             _risk_df = pd.DataFrame(_risk_summary_rows)
+            _risk_pa_df = pd.DataFrame(_risk_pa_summary_rows)
             _risk_projects_with_data = int((_risk_df["Risks"] > 0).sum()) if not _risk_df.empty else 0
             _risk_total_count = int(_risk_df["Risks"].sum()) if not _risk_df.empty else 0
             _risk_total_initial = float(_risk_df["Total risk (€)"].sum()) if not _risk_df.empty else 0.0
             _risk_total_covered = float(_risk_df["Covered risk (€)"].sum()) if not _risk_df.empty else 0.0
             _risk_total_uncovered = float(_risk_df["Uncovered risk (€)"].sum()) if not _risk_df.empty else 0.0
             _risk_total_coverage_pct = (_risk_total_covered / _risk_total_initial * 100.0) if _risk_total_initial > 0 else 0.0
+            _risk_total_pa_mitigation = float(_risk_pa_df["Planned+Approved mitigation (€)"].sum()) if not _risk_pa_df.empty else 0.0
+            _risk_total_pa_uncovered = float(_risk_pa_df["Uncovered risk after planned+approved (€)"].sum()) if not _risk_pa_df.empty else 0.0
+
+            def _risk_fmt_meur_pct(_amount, _pct, _signed=False):
+                _prefix = "-" if _signed and float(_amount or 0.0) < 0 else ""
+                return f"{_prefix}€ {abs(float(_amount or 0.0)) / 1_000_000:.2f}M ({float(_pct or 0.0):.1f}%)"
 
             _rk1, _rk2, _rk3, _rk4, _rk5 = st.columns(5)
             _rk1.metric("Projects with risks", _risk_projects_with_data)
@@ -2697,13 +3420,29 @@ if page == "🏠 1. Dashboard":
             if _risk_total_count == 0:
                 st.info("No financial risks registered yet.")
             else:
+                _wf_initial_m = _risk_total_initial / 1_000_000
+                _wf_mitigation_m = _risk_total_pa_mitigation / 1_000_000
+                _wf_uncovered_m = _risk_total_pa_uncovered / 1_000_000
+                _wf_mitigation_pct = (_risk_total_pa_mitigation / _risk_total_initial * 100.0) if _risk_total_initial > 0 else 0.0
+                _wf_uncovered_pct = (_risk_total_pa_uncovered / _risk_total_initial * 100.0) if _risk_total_initial > 0 else 0.0
                 _wf_fig = go.Figure(
                     go.Waterfall(
                         name="Financial risk",
                         measure=["absolute", "relative", "total"],
-                        x=["Total initial risk", "Covered", "Remaining risk"],
-                        y=[_risk_total_initial, -_risk_total_covered, _risk_total_uncovered],
+                        x=["Initial risk", "Planned+Approved mitigation", "Residual risks"],
+                        y=[_wf_initial_m, -_wf_mitigation_m, _wf_uncovered_m],
+                        text=[
+                            _risk_fmt_meur_pct(_risk_total_initial, 100.0),
+                            _risk_fmt_meur_pct(-_risk_total_pa_mitigation, _wf_mitigation_pct, _signed=True),
+                            _risk_fmt_meur_pct(_risk_total_pa_uncovered, _wf_uncovered_pct),
+                        ],
+                        textposition="outside",
+                        textfont={"size": 12},
+                        hovertemplate="%{x}<br>%{text}<extra></extra>",
                         connector={"line": {"color": "rgba(120,120,120,0.4)"}},
+                        increasing={"marker": {"color": "#4C78A8"}},
+                        decreasing={"marker": {"color": "#59A14F"}},
+                        totals={"marker": {"color": "#EDC948"}},
                     )
                 )
                 _wf_fig.update_layout(
@@ -2711,6 +3450,7 @@ if page == "🏠 1. Dashboard":
                     showlegend=False,
                     height=320,
                     margin={"l": 20, "r": 20, "t": 55, "b": 20},
+                    yaxis_title="Amount (M EUR)",
                 )
                 st.plotly_chart(_wf_fig, use_container_width=True)
 
@@ -3742,6 +4482,7 @@ if page == "🏠 1. Dashboard":
 
                 _task_to_org = {}
                 _task_to_org_rg = {}
+                _task_rg_by_key = {}
                 _task_plan_by_key_month = {}
                 _task_xc_plan_by_month = {m: 0.0 for m in _task_months}
                 _task_ids_by_key = {}
@@ -3773,6 +4514,7 @@ if page == "🏠 1. Dashboard":
                     _task_to_org.setdefault((None, _tname), _org_name)
                     _task_to_org_rg.setdefault((_mcr, _tname, _rg_plan), _org_name)
                     _task_to_org_rg.setdefault((None, _tname, _rg_plan), _org_name)
+                    _task_rg_by_key.setdefault((_tname, _mcr, _org_name), set()).add(_rg_plan)
 
                     _k = (_tname, _mcr, _org_name)
                     _task_plan_by_key_month.setdefault(_k, {})
@@ -3861,6 +4603,7 @@ if page == "🏠 1. Dashboard":
                         _row = {
                             "Task": _tname or "(unmapped task)",
                             "Project MCR #": _mcr or "(blank)",
+                            "Resource Group": ", ".join(sorted(_task_rg_by_key.get((_tname, _mcr, _org_name), {""}) - {""})) or "",
                             "Organisation": _org_name or "Unknown Org",
                         }
                         _plan_total = 0.0
@@ -4020,6 +4763,7 @@ if page == "🏠 1. Dashboard":
                             _parent = {
                                 "Task": _task_name,
                                 "Project MCR #": _task_mcr,
+                                "Resource Group": ", ".join(sorted({str(_dr2.get("Resource Group") or "").strip() for _, _dr2 in _odf.iterrows() if str(_dr2.get("Resource Group") or "").strip()})),
                                 "Organisation": "",
                             }
 
@@ -4060,6 +4804,7 @@ if page == "🏠 1. Dashboard":
                                     _child = {
                                         "Task": "",
                                         "Project MCR #": str(_dr.get("Project MCR #") or ""),
+                                        "Resource Group": str(_dr.get("Resource Group") or "").strip(),
                                         "Organisation": str(_dr.get("Organisation") or "").strip(),
                                     }
                                     for _c in _value_cols:
@@ -4211,6 +4956,7 @@ if page == "🏠 1. Dashboard":
                         _total_row = {
                             "Task": "TOTAL",
                             "Project MCR #": "",
+                            "Resource Group": "",
                             "Organisation": "",
                         }
                         for _c in _value_cols:
@@ -7063,6 +7809,13 @@ elif page == "📥 4. Actuals":
 
         with import_cost_tab:
             st.markdown("Upload non-labour cost actuals file (materials, travel, services, software, etc.).")
+            last_cost_import = db.get_last_import_run(project_id, "cost_actuals")
+            if last_cost_import:
+                st.info(
+                    f"Last cost file import: {last_cost_import.get('file_name') or '-'} | "
+                    f"Rows: {last_cost_import.get('row_count', 0)} | "
+                    f"Imported at: {last_cost_import.get('imported_at')}"
+                )
             uploaded_cost = st.file_uploader("Upload cost actuals file", type=["csv", "xlsx", "xls"], key="cost_actuals_upload")
             if uploaded_cost:
                 try:
@@ -7258,6 +8011,7 @@ elif page == "📥 4. Actuals":
                                 financial_document_posting_date=financial_document_posting_date_val or None,
                             )
                             imported += 1
+                        db.log_import_run(project_id, "cost_actuals", uploaded_cost.name if uploaded_cost else "", imported)
                         st.success(f"Imported {imported} cost rows.")
                         if skipped:
                             st.warning(f"Skipped {skipped} rows.")

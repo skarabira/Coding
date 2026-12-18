@@ -203,6 +203,29 @@ def init_db():
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS pf_driver_groups (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id   INTEGER NOT NULL,
+            group_name   TEXT NOT NULL,
+            created_at   TEXT DEFAULT (datetime('now')),
+            updated_at   TEXT DEFAULT (datetime('now')),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS pf_driver_group_members (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id      INTEGER NOT NULL,
+            group_id        INTEGER NOT NULL,
+            project_mcr     TEXT NOT NULL,
+            driver_name     TEXT NOT NULL,
+            resource_group  TEXT NOT NULL,
+            created_at      TEXT DEFAULT (datetime('now')),
+            updated_at      TEXT DEFAULT (datetime('now')),
+            UNIQUE(project_id, project_mcr, driver_name, resource_group),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            FOREIGN KEY (group_id) REFERENCES pf_driver_groups(id) ON DELETE CASCADE
+        );
+
         CREATE TABLE IF NOT EXISTS financial_risks (
             id                    INTEGER PRIMARY KEY AUTOINCREMENT,
             project_id            INTEGER NOT NULL,
@@ -1442,6 +1465,144 @@ def set_plan_user_preference(project_id, user_name, pref_key, pref_value):
         """,
         (project_id, user_name, pref_key, payload),
     )
+    conn.commit()
+    conn.close()
+
+
+# â”€â”€ Driver Grouping â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+def _driver_group_key(project_mcr, driver_name, resource_group):
+    return (
+        str(project_mcr or "").strip(),
+        str(driver_name or "").strip(),
+        str(resource_group or "").strip(),
+    )
+
+
+def get_driver_groups(project_id):
+    conn = get_conn()
+    rows = conn.execute(
+        """
+        SELECT g.id, g.project_id, g.group_name, g.created_at, g.updated_at, COUNT(m.id) AS member_count
+        FROM pf_driver_groups g
+        LEFT JOIN pf_driver_group_members m ON m.group_id = g.id
+        WHERE g.project_id=?
+        GROUP BY g.id, g.project_id, g.group_name, g.created_at, g.updated_at
+        ORDER BY g.updated_at DESC, g.id DESC
+        """,
+        (project_id,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_driver_group_members(group_id):
+    conn = get_conn()
+    rows = conn.execute(
+        """
+        SELECT *
+        FROM pf_driver_group_members
+        WHERE group_id=?
+        ORDER BY id
+        """,
+        (group_id,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_project_driver_group_members(project_id):
+    conn = get_conn()
+    rows = conn.execute(
+        """
+        SELECT m.*, g.group_name
+        FROM pf_driver_group_members m
+        JOIN pf_driver_groups g ON g.id = m.group_id
+        WHERE m.project_id=?
+        ORDER BY g.id, m.id
+        """,
+        (project_id,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def create_driver_group(project_id, group_name, member_keys):
+    member_keys = [
+        _driver_group_key(*_key)
+        for _key in list(member_keys or [])
+        if len(_key) >= 3
+    ]
+    member_keys = list(dict.fromkeys(member_keys))
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN")
+        cur = conn.execute(
+            """
+            INSERT INTO pf_driver_groups (project_id, group_name, created_at, updated_at)
+            VALUES (?, ?, datetime('now'), datetime('now'))
+            """,
+            (project_id, str(group_name or "").strip()),
+        )
+        group_id = int(cur.lastrowid)
+        for _mcr, _driver, _rg in member_keys:
+            conn.execute(
+                """
+                INSERT INTO pf_driver_group_members
+                    (project_id, group_id, project_mcr, driver_name, resource_group, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+                """,
+                (project_id, group_id, _mcr, _driver, _rg),
+            )
+        conn.commit()
+        return group_id
+    except sqlite3.IntegrityError as exc:
+        conn.rollback()
+        raise ValueError("One or more drivers are already assigned to a group for this project.") from exc
+    finally:
+        conn.close()
+
+
+def update_driver_group(group_id, project_id, group_name, member_keys):
+    member_keys = [
+        _driver_group_key(*_key)
+        for _key in list(member_keys or [])
+        if len(_key) >= 3
+    ]
+    member_keys = list(dict.fromkeys(member_keys))
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN")
+        conn.execute(
+            """
+            UPDATE pf_driver_groups
+            SET group_name=?, updated_at=datetime('now')
+            WHERE id=? AND project_id=?
+            """,
+            (str(group_name or "").strip(), group_id, project_id),
+        )
+        conn.execute("DELETE FROM pf_driver_group_members WHERE group_id=?", (group_id,))
+        for _mcr, _driver, _rg in member_keys:
+            conn.execute(
+                """
+                INSERT INTO pf_driver_group_members
+                    (project_id, group_id, project_mcr, driver_name, resource_group, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+                """,
+                (project_id, group_id, _mcr, _driver, _rg),
+            )
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        conn.rollback()
+        raise ValueError("One or more drivers are already assigned to a group for this project.") from exc
+    finally:
+        conn.close()
+
+
+def delete_driver_group(group_id):
+    conn = get_conn()
+    conn.execute("DELETE FROM pf_driver_group_members WHERE group_id=?", (group_id,))
+    conn.execute("DELETE FROM pf_driver_groups WHERE id=?", (group_id,))
     conn.commit()
     conn.close()
 

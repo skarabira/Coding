@@ -176,6 +176,89 @@ Root cause: **Key mismatch in task aggregation logic**
 - budget_planner.db: Local SQLite database
 - Start Budget Planner.bat: Windows launcher
 
+## Application Architecture
+
+```mermaid
+flowchart TB
+  User[Project manager / budget owner]
+  Launcher[Start Budget Planner.bat / streamlit run app.py]
+
+  subgraph UI[Streamlit application]
+    Sidebar[Navigation sidebar]
+    Dashboard[1. Dashboard]
+    Projects[2. Projects]
+    Planning[3. Budget Planning]
+    Actuals[4. Actuals]
+    Forecast[5. Manual Forecast Adjustment]
+    Risks[6. Financial Risk]
+    Mappings[7. Task Mappings]
+    Export[8. Export]
+    Guide[9. Operating Guide]
+  end
+
+  subgraph Logic[Application and business logic]
+    AppPy[app.py\nUI orchestration, calculations, charts]
+    DbPy[db.py\nSQLite schema, migrations, data access]
+    TaskMap[db_task_mappings.py\nActual-to-plan task mapping]
+    Overrides[db_forecast_overrides.py\nForecast override storage]
+    Reasons[db_adjustment_reasons.py\nOverride reason tracking]
+  end
+
+  subgraph Data[Local data layer]
+    SQLite[(budget_planner.db\nSQLite database)]
+    Tables[Projects, plan tasks/values, actuals, imports,\nforecast overrides, financial risks, mappings, cache]
+  end
+
+  subgraph Inputs[Inputs]
+    PlanFiles[Budget plan files]
+    ActualFiles[Labour and cost actuals]
+    ManualInput[Manual entries, mappings, overrides, risks]
+  end
+
+  subgraph Outputs[Outputs]
+    Charts[Plotly charts and Streamlit tables]
+    Excel[Excel downloads and exports]
+    Docs[README / operating guide]
+  end
+
+  User --> Launcher --> UI
+  UI --> AppPy
+  Dashboard --> AppPy
+  Projects --> AppPy
+  Planning --> AppPy
+  Actuals --> AppPy
+  Forecast --> AppPy
+  Risks --> AppPy
+  Mappings --> AppPy
+  Export --> AppPy
+  Guide --> AppPy
+
+  PlanFiles --> AppPy
+  ActualFiles --> AppPy
+  ManualInput --> AppPy
+
+  AppPy --> DbPy
+  AppPy --> TaskMap
+  AppPy --> Overrides
+  AppPy --> Reasons
+  DbPy --> SQLite
+  TaskMap --> SQLite
+  Overrides --> SQLite
+  Reasons --> SQLite
+  SQLite --> Tables
+  Tables --> AppPy
+
+  AppPy --> Charts
+  AppPy --> Excel
+  AppPy --> Docs
+```
+
+### Architecture layers
+- **User interface:** `app.py` builds the Streamlit pages, navigation, editable tables, filters, charts, and export buttons.
+- **Business logic:** The app combines plan data, actuals, MCR mappings, forecast overrides, adjustment reasons, and financial risks into dashboard/EAC views.
+- **Persistence:** `db.py` owns the SQLite schema, migrations, and shared data-access helpers; focused helper modules store mappings, overrides, and reasons.
+- **Inputs and outputs:** Users import plan/actual files, maintain manual mappings and risks, and export management-ready tables or Excel workbooks.
+
 ## Local Setup
 
 ### Prerequisites
